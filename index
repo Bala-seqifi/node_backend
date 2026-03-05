@@ -1,0 +1,210 @@
+// index.js
+// package.json: { "type": "module" }
+// npm i express mysql2
+
+import express from "express";
+import mysql from "mysql2/promise";
+import { userPersonalDetails } from "./controllers/userPersonalDetails.js";
+
+const app = express();
+app.use(express.json());
+
+// ------------------- MySQL Pool -------------------
+const mysqlConnection = mysql.createPool({
+  host: "localhost",
+  user: "root",
+  password: "",
+  database: "Fastfiber",
+  waitForConnections: true,
+  connectionLimit: 10,
+});
+
+export const checkDBConnection = async () => {
+  try {
+    const connection = await mysqlConnection.getConnection();
+    console.log("Database connected successfully");
+    connection.release();
+  } catch (error) {
+    console.error("Database connection failed:", error.message);
+  }
+};
+
+// LIST ALL EMPLOYEES (NO AUTH)
+// GET /api/employees?perpage=50&page=1&search=john
+app.get("/api/employees", async function listAllEmployees(req, res) {
+  try {
+    const perPage = Math.min(Number(req.query.perpage || 50), 200);
+    const page = Math.max(Number(req.query.page || 1), 1);
+    const search = String(req.query.search || "").trim();
+    const offset = (page - 1) * perPage;
+
+    const where = [];
+    const params = [];
+
+    if (search) {
+      where.push(`(
+        u.first_name LIKE ?
+        OR u.last_name LIKE ?
+        OR CONCAT(u.first_name,' ',u.last_name) LIKE ?
+        OR u.email LIKE ?
+        OR u.employee_id LIKE ?
+      )`);
+      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
+    // total count
+    const [countRows] = await mysqlConnection.query(
+      `SELECT COUNT(*) AS total FROM users u ${whereSql}`,
+      params
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+
+    // main list (adds office_name, state_code, manager info, wages_status)
+    const [users] = await mysqlConnection.query(
+      `
+      SELECT
+        u.*,
+        s.state_code AS state_code,
+        l.office_name AS office_name,
+        mgr.is_manager AS is_manager,
+        mgr.effective_date AS is_manager_effective_date,
+        COALESCE(pw.wages_status, 0) AS wages_status
+      FROM users u
+      LEFT JOIN states s ON s.id = u.state_id
+      LEFT JOIN locations l ON l.id = u.office_id
+
+      -- latest manager history row as of today
+      LEFT JOIN (
+        SELECT h.user_id, h.is_manager, h.effective_date
+        FROM user_is_manager_histories h
+        INNER JOIN (
+          SELECT user_id, effective_date, MAX(id) AS max_id
+          FROM user_is_manager_histories
+          WHERE effective_date <= CURDATE()
+          GROUP BY user_id, effective_date
+        ) x ON x.user_id = h.user_id AND x.effective_date = h.effective_date AND x.max_id = h.id
+        INNER JOIN (
+          SELECT user_id, MAX(effective_date) AS max_effective_date
+          FROM user_is_manager_histories
+          WHERE effective_date <= CURDATE()
+          GROUP BY user_id
+        ) y ON y.user_id = h.user_id AND y.max_effective_date = h.effective_date
+      ) mgr ON mgr.user_id = u.id
+
+      -- latest org history sub_position_id as of today
+      LEFT JOIN (
+        SELECT h.user_id, h.sub_position_id
+        FROM user_organization_history h
+        INNER JOIN (
+          SELECT user_id, effective_date, MAX(id) AS max_id
+          FROM user_organization_history
+          WHERE effective_date <= CURDATE()
+          GROUP BY user_id, effective_date
+        ) x ON x.user_id = h.user_id AND x.effective_date = h.effective_date AND x.max_id = h.id
+        INNER JOIN (
+          SELECT user_id, MAX(effective_date) AS max_effective_date
+          FROM user_organization_history
+          WHERE effective_date <= CURDATE()
+          GROUP BY user_id
+        ) y ON y.user_id = h.user_id AND y.max_effective_date = h.effective_date
+      ) uoh ON uoh.user_id = u.id
+
+      LEFT JOIN position_wages pw
+        ON pw.position_id = COALESCE(uoh.sub_position_id, u.sub_position_id)
+
+      ${whereSql}
+      ORDER BY u.id DESC
+      LIMIT ? OFFSET ?
+      `,
+      [...params, perPage, offset]
+    );
+
+    // additional locations for returned users (grouped by office_id like Laravel)
+    const userIds = users.map((u) => u.id);
+    let additionalByUser = new Map();
+
+    if (userIds.length) {
+      const placeholders = userIds.map(() => "?").join(",");
+      const [alRows] = await mysqlConnection.query(
+        `
+        SELECT
+          al.user_id,
+          al.id,
+          al.office_id,
+          al.state_id,
+          s.name AS state_name,
+          s.state_code AS state_code,
+          al.city_id,
+          c.name AS city_name,
+          l.office_name AS office_name
+        FROM additional_locations al
+        INNER JOIN (
+          SELECT user_id, office_id, MAX(id) AS max_id
+          FROM additional_locations
+          WHERE user_id IN (${placeholders})
+          GROUP BY user_id, office_id
+        ) x ON x.max_id = al.id
+        LEFT JOIN states s ON s.id = al.state_id
+        LEFT JOIN cities c ON c.id = al.city_id
+        LEFT JOIN locations l ON l.id = al.office_id
+        ORDER BY al.id DESC
+        `,
+        userIds
+      );
+
+      for (const row of alRows) {
+        const item = {
+          id: row.id ?? null,
+          state_id: row.state_id ?? null,
+          state_name: row.state_name ?? null,
+          state_code: row.state_code ?? null,
+          city_id: row.city_id ?? null,
+          city_name: row.city_name ?? null,
+          office_id: row.office_id ?? null,
+          office_name: row.office_name ?? null,
+        };
+
+        if (!additionalByUser.has(row.user_id)) additionalByUser.set(row.user_id, []);
+        additionalByUser.get(row.user_id).push(item);
+      }
+    }
+
+    // build final data array
+    const domain = process.env.APP_DOMAIN_NAME || "";
+    const data = users.map((u) => {
+      const user = { ...u };
+
+      // remove sensitive fields
+      delete user.password;
+      delete user.remember_token;
+
+      user.employee_image_s3 = user.image ? `${domain}/${user.image}` : null;
+      user.additional_location = additionalByUser.get(user.id) ?? [];
+
+      user.access_rights = [];
+      user.profile_access_config = [];
+
+      return user;
+    });
+
+    return res.json({
+      ApiName: "employees-list",
+      status: true,
+      message: "Successfully.",
+      data: {
+        current_page: page,
+        per_page: perPage,
+        total,
+        data,
+      },
+    });
+  } catch (e) {
+    return res.status(500).json({
+      ApiName: "employees-list",
+      status: false,
+      message: e.message,
+    });
+  }
+});
